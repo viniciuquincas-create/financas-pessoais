@@ -138,6 +138,42 @@ const aplicarRegraCompartilhada = lancamento => {
 const sameCardEntry = (a,b) => descKey(a.desc)===descKey(b.desc)
   && Math.abs(Number(a.valor||0)-Number(b.valor||0))<0.01
   && String(a.parcela||"").replace(/\s/g,"")===String(b.parcela||"").replace(/\s/g,"");
+const parcelamentoKey = (cardId,entry) => {
+  if(entry?.parcelamentoId) return String(entry.parcelamentoId);
+  const parcela=parseParcela(entry?.parcela);
+  if(!parcela) return null;
+  return `legado:${cardId}:${descKey(entry?.desc)}:${Number(entry?.valor||0).toFixed(2)}:${parcela.total}`;
+};
+const reconcileInstallmentMetadata = () => {
+  const monthKeys=Object.keys(localStorage).filter(k=>k.startsWith("month:"));
+  const months={};
+  const groups=new Map();
+  monthKeys.forEach(storageKey=>{
+    try { months[storageKey]=JSON.parse(localStorage.getItem(storageKey)); } catch { months[storageKey]=null; }
+    const md=months[storageKey];
+    Object.entries(md?.cartoes||{}).forEach(([cardId,items])=>(items||[]).forEach((item,index)=>{
+      if(!item.parcelamentoId) return;
+      const key=`${cardId}:${item.parcelamentoId}`;
+      if(!groups.has(key)) groups.set(key,[]);
+      groups.get(key).push({storageKey,cardId,index,item,mes:storageKey.slice(6)});
+    }));
+  });
+  const touched=new Set();
+  groups.forEach(entries=>{
+    if(entries.length<2) return;
+    const ordered=[...entries].sort((a,b)=>Number(a.item.projetado)-Number(b.item.projetado)||b.mes.localeCompare(a.mes));
+    const project=ordered.find(x=>x.item.projetoId)?.item.projetoId||null;
+    const category=(ordered.find(x=>x.item.cat&&x.item.cat!=="Outro")||ordered.find(x=>x.item.cat))?.item.cat||"Outro";
+    entries.forEach(ref=>{
+      const current=months[ref.storageKey]?.cartoes?.[ref.cardId]?.[ref.index];
+      if(!current||current.cat===category&&(current.projetoId||null)===project) return;
+      months[ref.storageKey].cartoes[ref.cardId][ref.index]={...current,cat:category,projetoId:project};
+      touched.add(ref.storageKey);
+    });
+  });
+  touched.forEach(storageKey=>localStorage.setItem(storageKey,JSON.stringify({...months[storageKey],atualizadoEm:new Date().toISOString()})));
+  return touched.size;
+};
 
 const load = async (key,fb=null) => { try{ const r=await window.storage.get(key); return r?JSON.parse(r.value):fb; }catch{ return fb; }};
 const save = async (key,val)     => { try{ await window.storage.set(key,JSON.stringify(val)); }catch{} };
@@ -937,7 +973,7 @@ function FixasView({month,setMonth,setFixasConfig,projects}) {
   );
 }
 
-function CartoesView({month, setMonth, mesKey, importCardEntries, projectMonthInstallments, projects}) {
+function CartoesView({month, setMonth, mesKey, importCardEntries, projectMonthInstallments, projects, updateCardPurchase}) {
   const [activeCard,setActiveCard]=useState("inter");
   const [showForm,setShowForm]=useState(false);
   const [showImport,setShowImport]=useState(false);
@@ -1062,8 +1098,11 @@ Retorne SOMENTE o array JSON.`;
   };
   const saveEditingEntry=index=>{
     if(!editEntry?.desc?.trim()||editEntry.valor==="") return;
-    const updated=items.map((item,i)=>i===index?{...item,...editEntry,desc:editEntry.desc.trim(),valor:Number(editEntry.valor)||0}:item);
-    setMonth({...month,cartoes:{...month.cartoes,[activeCard]:updated}});
+    const original=items[index];
+    const replacement={...original,...editEntry,desc:editEntry.desc.trim(),valor:Number(editEntry.valor)||0};
+    const updated=items.map((item,i)=>i===index?replacement:item);
+    const nextMonth={...month,cartoes:{...month.cartoes,[activeCard]:updated}};
+    updateCardPurchase(activeCard,original,{cat:replacement.cat||"Outro",projetoId:replacement.projetoId||null},nextMonth);
     setEditingEntry(null); setEditEntry(null);
   };
   const doImport=()=>{
@@ -1216,8 +1255,9 @@ Retorne SOMENTE o array JSON.`;
 
       {/* Contador */}
       {items.length>0&&(
-        <div style={{fontSize:10,color:"#7c8799",textAlign:"center",padding:"2px 0"}}>
-          {items.length} lançamento{items.length>1?"s":""} · toque na categoria para editar
+        <div style={{fontSize:10,color:"#7c8799",textAlign:"center",padding:"2px 0",lineHeight:1.5}}>
+          <div>{items.length} lançamento{items.length>1?"s":""} · toque na categoria para editar</div>
+          {items.some(t=>parseParcela(t.parcela))&&<div style={{color:"#5b58d6"}}>Compras parceladas mantêm a mesma categoria e projeto em todos os meses.</div>}
         </div>
       )}
 
@@ -1263,8 +1303,7 @@ Retorne SOMENTE o array JSON.`;
           {/* Linha 2: categoria editável */}
           <div style={{marginTop:8,display:"grid",gridTemplateColumns:"1fr 1fr",gap:6}}>
             <select value={t.cat||"Outro"} onChange={e=>{
-              const updated=(month.cartoes[activeCard]||[]).map(x=>x.id===t.id?{...x,cat:e.target.value}:x);
-              setMonth({...month,cartoes:{...month.cartoes,[activeCard]:updated}});
+              updateCardPurchase(activeCard,t,{cat:e.target.value});
             }} style={{
               background:`${card.color}11`,border:`1px solid ${card.color}33`,
               borderRadius:8,padding:"5px 10px",color:card.color,
@@ -1273,8 +1312,7 @@ Retorne SOMENTE o array JSON.`;
               {CATS.map(cat=><option key={cat} value={cat}>{cat}</option>)}
             </select>
             <ProjetoSelect value={t.projetoId} onChange={v=>{
-              const updated=(month.cartoes[activeCard]||[]).map(x=>x.id===t.id?{...x,projetoId:v}:x);
-              setMonth({...month,cartoes:{...month.cartoes,[activeCard]:updated}});
+              updateCardPurchase(activeCard,t,{projetoId:v});
             }} projects={projects}/>
           </div>
           </>)}
@@ -2315,7 +2353,7 @@ function AnáliseView({month, mesKey, setMonth}) {
   );
 }
 
-function ProjetosView({projects,setProjects,month,setMonth,mesKey}) {
+function ProjetosView({projects,setProjects,month,setMonth,mesKey,updateCardPurchase}) {
   const [novo,setNovo]=useState(null);
   const [selecionado,setSelecionado]=useState(projects[0]?.id||null);
   const [novoItem,setNovoItem]=useState({nome:"",valor:""});
@@ -2350,8 +2388,11 @@ function ProjetosView({projects,setProjects,month,setMonth,mesKey}) {
     setNovoItem({nome:"",valor:""});
   };
   const vincular=(g,projetoId)=>{
+    if(g.tipo==="cartao") {
+      updateCardPurchase(g.cartao,g.item,{projetoId:projetoId||null});
+      return;
+    }
     const md={...meses[g.mes],cartoes:{...(meses[g.mes]?.cartoes||{})},variaveis:[...(meses[g.mes]?.variaveis||[])],fixas:[...(meses[g.mes]?.fixas||[])]};
-    if(g.tipo==="cartao") md.cartoes[g.cartao]=(md.cartoes[g.cartao]||[]).map((x,i)=>i===g.index?{...x,projetoId:projetoId||null}:x);
     if(g.tipo==="variavel") md.variaveis=md.variaveis.map((x,i)=>i===g.index?{...x,projetoId:projetoId||null}:x);
     if(g.tipo==="fixa") md.fixas=md.fixas.map((x,i)=>i===g.index?{...x,projetoId:projetoId||null}:x);
     md.atualizadoEm=new Date().toISOString();
@@ -2700,6 +2741,7 @@ export default function App() {
           }
         }
       }catch{}
+      reconcileInstallmentMetadata();
       const [catsSaved,agendaSaved,locaisLegado,fixasSaved,receitasSaved,projetosSaved]=await Promise.all([load("config:cats"),load("config:agenda-locais"),load("config:locais"),load("config:fixas"),load("config:receitas-fixas"),load("config:projetos")]);
       if(Array.isArray(catsSaved)&&catsSaved.length){CATS=catsSaved;setCatsState(catsSaved);}
       let agenda=agendaSaved;
@@ -2901,6 +2943,38 @@ export default function App() {
       + (d.investimentos||[]).filter(i=>Number(i.atual)>0||Number(i.aporte)>0||Number(i.resgate)>0).length;
   };
 
+  const updateCardPurchase = (cardId,entry,changes,currentOverride=null) => {
+    const purchaseKey=parcelamentoKey(cardId,entry);
+    const entryId=entry?.id;
+    const keys=new Set(Object.keys(localStorage).filter(k=>k.startsWith("month:")));
+    keys.add(`month:${mesKey}`);
+    let selected=currentOverride||month;
+    keys.forEach(storageMonth=>{
+      const key=storageMonth.slice(6);
+      let md;
+      if(key===mesKey) md=selected;
+      else {
+        try { md=JSON.parse(localStorage.getItem(storageMonth)); } catch { md=null; }
+      }
+      if(!md?.cartoes?.[cardId]) return;
+      let changed=false;
+      const cartoes={...md.cartoes};
+      cartoes[cardId]=cartoes[cardId].map(item=>{
+        const samePurchase=purchaseKey
+          ? parcelamentoKey(cardId,item)===purchaseKey
+          : String(item.id)===String(entryId);
+        if(!samePurchase) return item;
+        changed=true;
+        return {...item,...changes,...(purchaseKey&&!item.parcelamentoId?{parcelamentoId:purchaseKey}:{})};
+      });
+      if(!changed) return;
+      const updated={...md,cartoes,atualizadoEm:new Date().toISOString()};
+      localStorage.setItem(storageMonth,JSON.stringify(updated));
+      if(key===mesKey) selected=updated;
+    });
+    if(selected) setMonthRaw(selected);
+  };
+
   const scheduleInstallments = (cardId, entries, sourceKey=mesKey) => {
     let projetados=0;
     for(const entry of entries) {
@@ -3097,9 +3171,9 @@ export default function App() {
             :view==="dashboard"?<Dashboard month={month} setView={setView}/>
             :view==="plantoes"?<PlantoesView month={month} setMonth={setMonthRaw} mesKey={mesKey} locaisConfig={locaisConfig} setLocaisConfig={setLocaisConfig}/>
             :view==="fixas"?<FixasView month={month} setMonth={setMonthRaw} setFixasConfig={setFixasConfig} projects={projects}/>
-            :view==="cartoes"?<CartoesView month={month} setMonth={setMonthRaw} mesKey={mesKey} importCardEntries={importCardEntries} projectMonthInstallments={projectMonthInstallments} projects={projects}/>
+            :view==="cartoes"?<CartoesView month={month} setMonth={setMonthRaw} mesKey={mesKey} importCardEntries={importCardEntries} projectMonthInstallments={projectMonthInstallments} projects={projects} updateCardPurchase={updateCardPurchase}/>
             :view==="variaveis"?<PixView month={month} setMonth={setMonthRaw} projects={projects}/>
-            :view==="projetos"?<ProjetosView projects={projects} setProjects={setProjects} month={month} setMonth={setMonthRaw} mesKey={mesKey}/>
+            :view==="projetos"?<ProjetosView projects={projects} setProjects={setProjects} month={month} setMonth={setMonthRaw} mesKey={mesKey} updateCardPurchase={updateCardPurchase}/>
             :view==="investimentos"?<InvestView month={month} setMonth={setMonthRaw} mesKey={mesKey}/>
             :view==="analise"?<AnáliseView month={month} mesKey={mesKey} setMonth={setMonthRaw}/>
             :view==="config"?<ConfigView cats={cats} setCats={setCats} locaisConfig={locaisConfig} setLocaisConfig={setLocaisConfig} fixasConfig={fixasConfig} setFixasConfig={setFixasConfig} receitasFixasConfig={receitasFixasConfig} setReceitasFixasConfig={setReceitasFixasConfig}/>
